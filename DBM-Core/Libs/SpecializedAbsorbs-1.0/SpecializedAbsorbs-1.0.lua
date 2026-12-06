@@ -343,14 +343,12 @@ end
 
 -- Tries to get a working unitId and calls the given UnitXXX() function
 local function UnitDispatch(func, guid, name)
-	local result = func(name)
-	if not result then
-		local unit = GetUnitId(guid, name)
-		if unit then
-			result = func(unit)
-		end
-	end
-	return result
+    if type(func) ~= "function" or type(guid) ~= "string" or guid == "" then return 0 end
+    local unit = GetUnitId(guid, name)
+    if not unit or not UnitExists(unit) or UnitGUID(unit) ~= guid then return 0 end
+    local ok, value = pcall(func, unit)
+    if not ok or type(value) ~= "number" or value ~= value or value < 0 or value == math.huge then return 0 end
+    return value
 end
 
 --------------------
