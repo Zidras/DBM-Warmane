@@ -96,12 +96,13 @@ class SchedulerFailsafeTests(unittest.TestCase):
 
     def test_self_reschedule_stops_at_limit_and_can_be_cancelled(self):
         lua=scheduler()
-        lua.execute('''done=0;function again()done=done+1;M:Schedule(0,again)end
+        lua.execute('''debug.sethook(function()error('test instruction limit exceeded')end,'',1000000)
+            done=0;function again()done=done+1;M:Schedule(0,again)end
             M:Schedule(0,again);tick();assert(done==1024 and #errors==1 and F.shown)
             tick();assert(done==2048 and #errors==1)
             M:Unschedule(again);tick();assert(done==2048 and not F.shown)
             M:Schedule(0,again);tick();assert(done==3072 and #errors==2)
-            M:Unschedule(again);tick()''')
+            M:Unschedule(again);tick();debug.sethook()''')
 
     def test_fifo_survives_heap_rebuild_and_cached_table_reuse(self):
         lua=scheduler()
