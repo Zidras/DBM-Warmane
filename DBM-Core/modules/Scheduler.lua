@@ -55,6 +55,9 @@ local insert, removeAllMatching, getMin, deleteMin
 do
 	local heap = {}
 	local firstFree = 1
+    local function before(a, b)
+        return a.time < b.time or a.time == b.time and (a.order or 0) < (b.order or 0)
+    end
 
 	-- gets the next task
 	function getMin()
@@ -64,7 +67,7 @@ do
 	-- restores the heap invariant by moving an item up
 	local function siftUp(n)
 		local parent = floor(n / 2)
-		while n > 1 and heap[parent].time > heap[n].time do -- move the element up until the heap invariant is restored, meaning the element is at the top or the element's parent is <= the element
+		while n > 1 and before(heap[n], heap[parent]) do -- move the element up until the heap invariant is restored, meaning the element is at the top or the element's parent is <= the element
 			heap[n], heap[parent] = heap[parent], heap[n] -- swap the element with its parent
 			n = parent
 			parent = floor(n / 2)
@@ -78,12 +81,12 @@ do
 			-- swap the element with its smaller child
 			if 2 * n + 1 == firstFree then -- n does not have a right child --> it only has a left child as #children >= 1
 				m = 2 * n -- left child
-			elseif heap[2 * n].time < heap[2 * n + 1].time then -- #children = 2 and left child < right child
+			elseif before(heap[2 * n], heap[2 * n + 1]) then -- #children = 2 and left child < right child
 				m = 2 * n -- left child
 			else -- #children = 2 and right child is smaller than the left one
 				m = 2 * n + 1 -- right
 			end
-			if heap[n].time <= heap[m].time then -- n is <= its smallest child --> heap invariant restored
+			if not before(heap[m], heap[n]) then -- n is <= its smallest child --> heap invariant restored
 				return
 			end
 			heap[n], heap[m] = heap[m], heap[n]
@@ -157,27 +160,48 @@ local function getWrapper(n)
 	return wrappers[n]
 end
 
+-- Mortoize stability overlay 2026.12.05.1.
+local deferred, dispatching, sequence = {}, false, 0
+local stats = {revision="2026.12.05.1", callbacks=0, budgetYields=0, maxLateness=0, maxBatch=0}
+schedulerFrame.MortoizeStability = stats
+local MAX_CALLBACKS, MAX_MS = 64, 2
+local profile = debugprofilestop
+local function invoke(task)
+    if task.n == #task then task.func(unpack(task))
+    else getWrapper(task.n)(task.func, task) end
+end
 local nextModSyncSpamUpdate = 0
 --mainFrame:SetScript("OnUpdate", function(self, elapsed)
 local function onUpdate(self, elapsed)
 	local time = GetTime()
 
-	-- execute scheduled tasks
-	local nextTask = getMin()
-	while nextTask and nextTask.func and nextTask.time <= time do
-		deleteMin()
-		local n = nextTask.n
-		if n == #nextTask then
-			nextTask.func(unpack(nextTask))
-		else
-			-- too many nil values (or a trailing nil)
-			-- this is bad because unpack will not work properly
-			-- TODO: is there a better solution?
-			getWrapper(n)(nextTask.func, nextTask)
-		end
-		pushCachedTable(nextTask)
-		nextTask = getMin()
-	end
+	-- Move only the previous generation into the heap.
+    if #deferred > 0 then
+        local ready = deferred
+        deferred = {}
+        for i = 1, #ready do insert(ready[i]) end
+    end
+    local started = profile and profile()
+    local calls = 0
+    local nextTask = getMin()
+    while nextTask and nextTask.func and nextTask.time <= time and calls < MAX_CALLBACKS do
+        if calls > 0 and started and profile() - started >= MAX_MS then break end
+        deleteMin()
+        stats.maxLateness = math.max(stats.maxLateness, math.max(0, time - nextTask.time))
+        dispatching = true
+        local ok, why = pcall(invoke, nextTask)
+        dispatching = false
+        calls = calls + 1
+        stats.callbacks = stats.callbacks + 1
+        pushCachedTable(nextTask)
+        if not ok then
+            local handler = geterrorhandler and geterrorhandler()
+            if handler then handler(why) else error(why) end
+        end
+        nextTask = getMin()
+    end
+    stats.maxBatch = math.max(stats.maxBatch, calls)
+    if nextTask and nextTask.time <= time then stats.budgetYields = stats.budgetYields + 1 end
 
 	-- execute OnUpdate handlers of all modules
 	local foundModFunctions = 0
@@ -203,7 +227,7 @@ local function onUpdate(self, elapsed)
 			private.modSyncSpam[k] = nil
 		end
 	end
-	if not nextTask and foundModFunctions == 0 then--Nothing left, stop scheduler
+	if not nextTask and #deferred == 0 and foundModFunctions == 0 then--Nothing left, stop scheduler
 		schedulerFrame:SetScript("OnUpdate", nil)
 		schedulerFrame:Hide()
 	end
@@ -224,6 +248,10 @@ function module:UpdateZone()
 end
 
 local function schedule(t, f, mod, ...)
+    if type(t) ~= "number" or t ~= t or t == math.huge or t == -math.huge then
+        error("DBM:Schedule requires a finite delay", 2)
+    end
+    if t < 0 then t = 0 end
 	if type(f) ~= "function" then
 		error("usage: schedule(time, func, [mod, args...])", 2)
 	end
@@ -245,7 +273,9 @@ local function schedule(t, f, mod, ...)
 	else -- create a new table
 		v = {time = GetTime() + t, func = f, mod = mod, n = select("#", ...), ...}
 	end
-	insert(v)
+    sequence = sequence + 1
+    v.order = sequence
+    if dispatching then deferred[#deferred + 1] = v else insert(v) end
 end
 
 --Boss mod prototype usage methods (for announces countdowns and yell scheduling
@@ -262,6 +292,13 @@ function module:ScheduleCountdown(time, numAnnounces, func, mod, prototype, ...)
 end
 
 local function unschedule(f, mod, ...)
+    for i = #deferred, 1, -1 do
+        local v, match = deferred[i], true
+        if (not f or v.func == f) and (not mod or v.mod == mod) then
+            for j = 1, select("#", ...) do if select(j, ...) ~= v[j] then match = false; break end end
+            if match then pushCachedTable(tremove(deferred, i)) end
+        end
+    end
 	if not f and not mod then
 		--Dangerous to use, should only ever happen with a force disable
 		removeAllMatching()
